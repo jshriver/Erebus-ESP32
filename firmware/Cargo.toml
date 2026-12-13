@@ -1,0 +1,39 @@
+[package]
+name         = "erebus-esp32s31"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.95"
+description  = "Erebus running bare metal (no_std) on an ESP32-S31, UCI over UART0"
+publish      = false
+
+[[bin]]
+name = "erebus-esp32s31"
+path = "src/main.rs"
+test  = false
+bench = false
+
+[dependencies]
+# The engine core without std: no threads, no Syzygy, net streamed from flash.
+erebus = { path = "..", default-features = false }
+
+esp-hal                = { version = "1.2.3", features = ["esp32s31", "unstable"] }
+esp-alloc              = { version = "0.11.0", features = ["esp32s31"] }
+esp-storage            = { version = "0.10.0", features = ["esp32s31"] }
+esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s31"] }
+critical-section       = "1.2.0"
+
+[features]
+# Interrupt-driven UART receive. Off by default: on esp-hal 1.2.3 + ESP32-S31 (seen
+# under esp-emu) the core hangs when the interrupt fires. Try it on real silicon.
+uart-rx-irq = []
+
+[profile.dev]
+# Unoptimised code is far too slow (and too big) for a chess engine on a microcontroller.
+opt-level = 3
+
+[profile.release]
+opt-level     = 3
+lto           = "fat"
+codegen-units = 1
+panic         = "abort"
+debug         = 2       # symbols stay in the ELF only, not in the flashed image

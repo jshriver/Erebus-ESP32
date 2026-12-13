@@ -1,0 +1,48 @@
+[package]
+name = "erebus"
+version = "2.2.7"
+edition = "2024"
+rust-version = "1.88"
+description = "UCI chess engine with NNUE evaluation"
+# The ESP32 firmware is its own crate (different target, its own .cargo/config.toml).
+exclude = ["firmware"]
+
+[lib]
+name = "erebus"
+path = "src/lib.rs"
+
+[[bin]]
+name = "erebus"
+path = "src/main.rs"
+required-features = ["std"]
+
+[features]
+default = ["std"]
+# Host build: threads (Lazy SMP), stdin/stdout UCI, Syzygy, datagen, probe, genfens,
+# and the net embedded in the binary.
+std = ["embed-net", "dep:shakmaty", "dep:shakmaty-syzygy", "dep:sfbinpack"]
+# Embed nets/net.nnue with include_bytes!. The firmware leaves this off and streams
+# the net from its own flash partition instead (the image can map only 4 MB).
+embed-net = []
+
+[dependencies]
+shakmaty        = { version = "0.30.1", optional = true }
+shakmaty-syzygy = { version = "0.28.1", optional = true }
+sfbinpack       = { version = "0.6.5", optional = true }
+# f64::ln for the LMR table without std.
+libm            = "0.2"
+
+# AtomicU64 for 32-bit targets with no native 64-bit atomics (the RISC-V ESP32s).
+# Elsewhere the native type is used (see src/sync.rs).
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = { version = "1.11", default-features = false, features = ["fallback"] }
+
+[dev-dependencies]
+shakmaty = "0.30.1"
+
+[profile.release]
+opt-level     = 3
+lto           = "fat"   # whole-program inlining across crate boundaries
+codegen-units = 1       # no per-unit boundaries limiting LTO / inlining
+panic         = "abort" # no unwinding tables; nothing uses catch_unwind
+debug         = true    # symbols for profiling (perf / flamegraph); no runtime cost
