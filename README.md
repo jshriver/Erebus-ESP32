@@ -23,6 +23,114 @@ emulator.
 
 ---
 
+
+## ESP32-S31 (bare metal, `no_std`)
+
+Erebus runs here with no OS: bare metal on an ESP32-S31 with 16 MB flash and 32 MB PSRAM.
+It speaks UCI over UART0 (GPIO58 TX, GPIO59 RX, 115200 baud). It uses the same engine
+code, net and search as the PC build. Searches give the same node counts as on a PC with
+the same hash size.
+
+### How it is put together
+
+The engine in [`src/`](src/) is a library with a `std` feature (on by default):
+
+| | PC (`std`, default) | Board (`default-features = false`) |
+|---|---|---|
+| Console | stdin / stdout, a reader thread | UART0, polled (`src/uci_bare.rs`) |
+| Search | Lazy SMP threads | one core; polls the UART every 16 nodes for `stop` / `ponderhit` / `isready` |
+| Net | embedded with `include_bytes!` | streamed from the `nnue` flash partition into PSRAM at boot (~0.3 s) |
+| Syzygy, datagen, probe, genfens | yes | no |
+| Hash | default 16 MB, max 1024 | default 8 MB, max 16 MB (the net takes about 13 MB of the 32 MB PSRAM) |
+| 64-bit atomics | native | `portable-atomic` (RV32 has none) |
+
+The firmware gives the engine a clock, console output and console input through three
+functions (`erebus_now_micros`, `erebus_write`, `erebus_read_byte`; see [`src/sys.rs`](src/sys.rs)).
+
+The net does not go into the firmware image. The app image can map only 4 MB of flash,
+and the net is 12.86 MB (12,856,640 bytes). Flash layout ([`firmware/partitions.csv`](firmware/partitions.csv)):
+
+| Partition | Offset | Size | Holds |
+|---|---|---|---|
+| nvs | 0x9000 | 24 KB | (unused) |
+| factory | 0x10000 | 2.9 MB | firmware (~1.2 MB) |
+| nnue | 0x300000 | 13 MB | `nets/net.nnue` |
+
+### Building and flashing
+
+You need stable Rust ≥ 1.95 with the `riscv32imafc-unknown-none-elf` target
+(`firmware/rust-toolchain.toml` installs it) and `espflash` 4.x.
+
+```bash
+cd firmware
+make flash-net     # once: write the net to the nnue partition (again only for a new net)
+make run           # build, flash firmware + partition table, open the monitor
+```
+
+`PORT=/dev/ttyUSB0 make ...` picks the port. Type `uci`, `isready`, `go depth 8`, `bench 6`,
+`d` and so on in the monitor.
+
+If your `~/.cargo/config.toml` sets `build.rustflags` (for example `target-cpu=native`), the firmware's
+`firmware/.cargo/config.toml` sets `target.<triple>.rustflags`, which takes precedence, so the
+x86 flags do not reach this build.
+
+### Using it from a chess GUI
+
+Point the GUI's engine command at the bridge. It joins the GUI to the serial port, waits
+until the board is up, and keeps the boot log off the GUI's stdout:
+
+```
+/path/to/Erebus-ESP32/firmware/tools/uci-bridge.py /dev/ttyUSB0
+```
+
+### Running in the emulator
+
+```bash
+cd firmware
+make emu        # esp-emu with 32 MB PSRAM; UCI on this terminal
+make emu-tcp    # UCI on 127.0.0.1:5555; GUI command: firmware/tools/uci-bridge.py tcp:127.0.0.1:5555
+```
+
+`make image` writes the merged 16 MB flash image (firmware and net) to `firmware/target/emu/flash.bin`.
+
+The emulator has run all of these:
+
+- boot, net load, `uci` / `isready` / `position` / `go`
+- `go infinite` + `stop`
+- `isready` answered during a search
+- a 38-ply `position ... moves` line sent during a search
+- `movetime` and clock-based time management
+- the bridge over `--uart-tcp`
+
+A search gives the same nodes, score and PV as the PC build (for example `go depth 7`
+from the start position after `e2e4`: 2,739 nodes, score -58, bestmove e7e5).
+
+### Changing the net
+
+The net must have the erebus-esp32 layout: `(768x16hm -> 512)x2 -> 32 -> 32 -> 1` with
+8 output buckets, as saved by bullet (`quantised.bin`, 12,856,640 bytes). Copy it to
+`nets/net.nnue`, then run `make flash-net` (board) or `make image` (emulator). The firmware
+reads the net from flash, so you do not need to rebuild it. The PC build embeds the net at
+compile time; `EREBUS_NET=/path/to/net.bin cargo build --release` embeds a different file.
+
+### Known limits and next steps
+
+- **Speed.** The emulator shows about 7,000 nodes per second. Its timing is not exact
+  silicon timing, so measure on the board with `bench 6`. The cost is mostly the net: the
+  512-wide accumulators and the 1024→32 layer run as plain scalar code with weights in
+  PSRAM. The S31's SIMD (PIE) instructions could speed both up.
+- **UART receive interrupt.** It is off by default (`--features uart-rx-irq` turns it on).
+  With esp-hal 1.2.3 on the S31 under esp-emu, the core hangs as soon as the interrupt
+  fires, before the handler runs. Polling every 16 nodes takes its place. Worth retrying on
+  real silicon or with a newer esp-hal.
+- **One core.** The second core could run a Lazy-SMP helper. esp-hal has `CpuControl` for
+  the S31. Moving the console to core 0 would also free the search from polling.
+- No Syzygy (no filesystem; an SD card would be the way), and no `EvalFile`.
+
+---
+
+
+
 ## Evaluation
 
 NNUE only; there is no handcrafted evaluation.
@@ -193,111 +301,6 @@ Adjudication: win at |score| ≥ 2500 for 4 plies; draw from ply 80 at
 |score| ≤ 10 for 8 plies; plus mate, stalemate, repetition, 50-move rule,
 insufficient material and tablebases. Scores are clamped to ±32000, so mate
 and TB scores fall outside the trainer's |score| ≤ 10000 filter.
-
----
-
-## ESP32-S31 (bare metal, `no_std`)
-
-Erebus runs here with no OS: bare metal on an ESP32-S31 with 16 MB flash and 32 MB PSRAM.
-It speaks UCI over UART0 (GPIO58 TX, GPIO59 RX, 115200 baud). It uses the same engine
-code, net and search as the PC build. Searches give the same node counts as on a PC with
-the same hash size.
-
-### How it is put together
-
-The engine in [`src/`](src/) is a library with a `std` feature (on by default):
-
-| | PC (`std`, default) | Board (`default-features = false`) |
-|---|---|---|
-| Console | stdin / stdout, a reader thread | UART0, polled (`src/uci_bare.rs`) |
-| Search | Lazy SMP threads | one core; polls the UART every 16 nodes for `stop` / `ponderhit` / `isready` |
-| Net | embedded with `include_bytes!` | streamed from the `nnue` flash partition into PSRAM at boot (~0.3 s) |
-| Syzygy, datagen, probe, genfens | yes | no |
-| Hash | default 16 MB, max 1024 | default 8 MB, max 16 MB (the net takes about 13 MB of the 32 MB PSRAM) |
-| 64-bit atomics | native | `portable-atomic` (RV32 has none) |
-
-The firmware gives the engine a clock, console output and console input through three
-functions (`erebus_now_micros`, `erebus_write`, `erebus_read_byte`; see [`src/sys.rs`](src/sys.rs)).
-
-The net does not go into the firmware image. The app image can map only 4 MB of flash,
-and the net is 12.86 MB (12,856,640 bytes). Flash layout ([`firmware/partitions.csv`](firmware/partitions.csv)):
-
-| Partition | Offset | Size | Holds |
-|---|---|---|---|
-| nvs | 0x9000 | 24 KB | (unused) |
-| factory | 0x10000 | 2.9 MB | firmware (~1.2 MB) |
-| nnue | 0x300000 | 13 MB | `nets/net.nnue` |
-
-### Building and flashing
-
-You need stable Rust ≥ 1.95 with the `riscv32imafc-unknown-none-elf` target
-(`firmware/rust-toolchain.toml` installs it) and `espflash` 4.x.
-
-```bash
-cd firmware
-make flash-net     # once: write the net to the nnue partition (again only for a new net)
-make run           # build, flash firmware + partition table, open the monitor
-```
-
-`PORT=/dev/ttyUSB0 make ...` picks the port. Type `uci`, `isready`, `go depth 8`, `bench 6`,
-`d` and so on in the monitor.
-
-If your `~/.cargo/config.toml` sets `build.rustflags` (for example `target-cpu=native`), the firmware's
-`firmware/.cargo/config.toml` sets `target.<triple>.rustflags`, which takes precedence, so the
-x86 flags do not reach this build.
-
-### Using it from a chess GUI
-
-Point the GUI's engine command at the bridge. It joins the GUI to the serial port, waits
-until the board is up, and keeps the boot log off the GUI's stdout:
-
-```
-/path/to/Erebus-ESP32/firmware/tools/uci-bridge.py /dev/ttyUSB0
-```
-
-### Running in the emulator
-
-```bash
-cd firmware
-make emu        # esp-emu with 32 MB PSRAM; UCI on this terminal
-make emu-tcp    # UCI on 127.0.0.1:5555; GUI command: firmware/tools/uci-bridge.py tcp:127.0.0.1:5555
-```
-
-`make image` writes the merged 16 MB flash image (firmware and net) to `firmware/target/emu/flash.bin`.
-
-The emulator has run all of these:
-
-- boot, net load, `uci` / `isready` / `position` / `go`
-- `go infinite` + `stop`
-- `isready` answered during a search
-- a 38-ply `position ... moves` line sent during a search
-- `movetime` and clock-based time management
-- the bridge over `--uart-tcp`
-
-A search gives the same nodes, score and PV as the PC build (for example `go depth 7`
-from the start position after `e2e4`: 2,739 nodes, score -58, bestmove e7e5).
-
-### Changing the net
-
-The net must have the erebus-esp32 layout: `(768x16hm -> 512)x2 -> 32 -> 32 -> 1` with
-8 output buckets, as saved by bullet (`quantised.bin`, 12,856,640 bytes). Copy it to
-`nets/net.nnue`, then run `make flash-net` (board) or `make image` (emulator). The firmware
-reads the net from flash, so you do not need to rebuild it. The PC build embeds the net at
-compile time; `EREBUS_NET=/path/to/net.bin cargo build --release` embeds a different file.
-
-### Known limits and next steps
-
-- **Speed.** The emulator shows about 7,000 nodes per second. Its timing is not exact
-  silicon timing, so measure on the board with `bench 6`. The cost is mostly the net: the
-  512-wide accumulators and the 1024→32 layer run as plain scalar code with weights in
-  PSRAM. The S31's SIMD (PIE) instructions could speed both up.
-- **UART receive interrupt.** It is off by default (`--features uart-rx-irq` turns it on).
-  With esp-hal 1.2.3 on the S31 under esp-emu, the core hangs as soon as the interrupt
-  fires, before the handler runs. Polling every 16 nodes takes its place. Worth retrying on
-  real silicon or with a newer esp-hal.
-- **One core.** The second core could run a Lazy-SMP helper. esp-hal has `CpuControl` for
-  the S31. Moving the console to core 0 would also free the search from polling.
-- No Syzygy (no filesystem; an SD card would be the way), and no `EvalFile`.
 
 ---
 
