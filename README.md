@@ -28,8 +28,8 @@ emulator.
 
 Erebus runs here with no OS: bare metal on an ESP32-S31 with 16 MB flash and 32 MB PSRAM.
 It speaks UCI over UART0 (GPIO58 TX, GPIO59 RX, 115200 baud). It uses the same engine
-code, net and search as the PC build. Searches give the same node counts as on a PC with
-the same hash size.
+code, evaluation and search as the PC build. Searches give the same node counts as on a PC
+with the same hash size.
 
 ### How it is put together
 
@@ -39,22 +39,21 @@ The engine in [`src/`](src/) is a library with a `std` feature (on by default):
 |---|---|---|
 | Console | stdin / stdout, a reader thread | UART0, polled (`src/uci_bare.rs`) |
 | Search | Lazy SMP threads | one core; polls the UART every 16 nodes for `stop` / `ponderhit` / `isready` |
-| Net | embedded with `include_bytes!` | streamed from the `nnue` flash partition into PSRAM at boot (~0.3 s) |
-| Syzygy, datagen, probe, genfens | yes | no |
-| Hash | default 16 MB, max 1024 | default 8 MB, max 16 MB (the net takes about 13 MB of the 32 MB PSRAM) |
+| Evaluation | hand-crafted (no net) | the same; the KPK bitbase is built at boot |
+| Syzygy, datagen, genfens | yes | no |
+| Hash | default 16 MB, max 1024 | default 16 MB, max 24 MB (in the 32 MB PSRAM) |
 | 64-bit atomics | native | `portable-atomic` (RV32 has none) |
 
 The firmware gives the engine a clock, console output and console input through three
 functions (`erebus_now_micros`, `erebus_write`, `erebus_read_byte`; see [`src/sys.rs`](src/sys.rs)).
 
-The net does not go into the firmware image. The app image can map only 4 MB of flash,
-and the net is 12.86 MB (12,856,640 bytes). Flash layout ([`firmware/partitions.csv`](firmware/partitions.csv)):
+Flash layout ([`firmware/partitions.csv`](firmware/partitions.csv)); the app image can
+map only 4 MB of flash, and the rest of the 16 MB is unused:
 
 | Partition | Offset | Size | Holds |
 |---|---|---|---|
 | nvs | 0x9000 | 24 KB | (unused) |
-| factory | 0x10000 | 2.9 MB | firmware (~1.2 MB) |
-| nnue | 0x300000 | 13 MB | `nets/net.nnue` |
+| factory | 0x10000 | 3.9 MB | firmware |
 
 ### Building and flashing
 
@@ -63,7 +62,6 @@ You need stable Rust ≥ 1.95 with the `riscv32imafc-unknown-none-elf` target
 
 ```bash
 cd firmware
-make flash-net     # once: write the net to the nnue partition (again only for a new net)
 make run           # build, flash firmware + partition table, open the monitor
 ```
 
@@ -91,11 +89,11 @@ make emu        # esp-emu with 32 MB PSRAM; UCI on this terminal
 make emu-tcp    # UCI on 127.0.0.1:5555; GUI command: firmware/tools/uci-bridge.py tcp:127.0.0.1:5555
 ```
 
-`make image` writes the merged 16 MB flash image (firmware and net) to `firmware/target/emu/flash.bin`.
+`make image` writes the merged 16 MB flash image to `firmware/target/emu/flash.bin`.
 
 The emulator has run all of these:
 
-- boot, net load, `uci` / `isready` / `position` / `go`
+- boot, `uci` / `isready` / `position` / `go`
 - `go infinite` + `stop`
 - `isready` answered during a search
 - a 38-ply `position ... moves` line sent during a search
@@ -103,29 +101,21 @@ The emulator has run all of these:
 - the bridge over `--uart-tcp`
 
 A search gives the same nodes, score and PV as the PC build (for example `go depth 7`
-from the start position after `e2e4`: 2,739 nodes, score -58, bestmove e7e5).
-
-### Changing the net
-
-The net must have the erebus-esp32 layout: `(768x16hm -> 512)x2 -> 32 -> 32 -> 1` with
-8 output buckets, as saved by bullet (`quantised.bin`, 12,856,640 bytes). Copy it to
-`nets/net.nnue`, then run `make flash-net` (board) or `make image` (emulator). The firmware
-reads the net from flash, so you do not need to rebuild it. The PC build embeds the net at
-compile time; `EREBUS_NET=/path/to/net.bin cargo build --release` embeds a different file.
+from the start position after `e2e4`: 2,979 nodes, score -38, bestmove e7e5).
 
 ### Known limits and next steps
 
-- **Speed.** The emulator shows about 7,000 nodes per second. Its timing is not exact
-  silicon timing, so measure on the board with `bench 6`. The cost is mostly the net: the
-  512-wide accumulators and the 1024→32 layer run as plain scalar code with weights in
-  PSRAM. The S31's SIMD (PIE) instructions could speed both up.
+- **Speed.** The emulator shows about 18,700 nodes per second (`go depth 11` from the start
+  position), against about 7,000 with the NNUE on `main`. Its timing is not exact silicon
+  timing, so measure on the board with `bench 6`. The evaluation is plain scalar bitboard
+  code; the pawn-structure cache saves about 15 % of the time.
 - **UART receive interrupt.** It is off by default (`--features uart-rx-irq` turns it on).
   With esp-hal 1.2.3 on the S31 under esp-emu, the core hangs as soon as the interrupt
   fires, before the handler runs. Polling every 16 nodes takes its place. Worth retrying on
   real silicon or with a newer esp-hal.
 - **One core.** The second core could run a Lazy-SMP helper. esp-hal has `CpuControl` for
   the S31. Moving the console to core 0 would also free the search from polling.
-- No Syzygy (no filesystem; an SD card would be the way), and no `EvalFile`.
+- No Syzygy (no filesystem; an SD card would be the way).
 
 ---
 
@@ -133,33 +123,39 @@ compile time; `EREBUS_NET=/path/to/net.bin cargo build --release` embeds a diffe
 
 ## Evaluation
 
-NNUE only; there is no handcrafted evaluation.
+This branch (`erebus-esp32-hce`) replaces the NNUE with a hand-crafted evaluation
+(HCE), so the engine needs no net and fits easily on a microcontroller.
 
-- **Architecture:** `(768x16hm -> 512) x 2 -> 32 -> 32 -> 1`, with SCReLU after
-  every hidden layer. The 768 inputs are color x piece x square, from each
-  side's perspective, with a separate set of input weights for each of 16 king
-  buckets. The board is mirrored horizontally when the king is on files e-h. 8
-  output buckets, chosen by piece count, select the weights of the 32, 32 and 1
-  layers.
-- **Quantisation:** QA = 255 on the i16 accumulators. QB = 64 on the i8 weights
-  of the 1024 -> 32, 32 -> 32 and 32 -> 1 layers. Biases are f32 and the eval
-  scale is 400. The 1024 -> 32 layer runs in integers; the last two layers run
-  in f32. Trained with [bullet](https://github.com/jw1912/bullet) (see
-  erebus-trainer-esp32).
-- **Incremental accumulators:** two i16 accumulators (White's and Black's
-  perspective) live on a stack, one pair per ply, and are computed lazily when
-  an eval is requested. A move toggles at most 4 features. A king move into a
-  new bucket rebuilds that side's accumulator from a per-bucket cache, and
-  unmake just returns to the parent entry.
-- **Eval cache:** recent evals are kept by Zobrist hash, so a position reached
-  again skips the forward pass.
-- **SIMD:** AVX2 on x86-64 and NEON on aarch64, with a scalar fallback. The
-  2048 -> 16 layer skips inputs that are zero after the clamp. Tests check that
-  the SIMD kernels are bit-identical to the scalar reference.
+The evaluation is a port of the classical evaluation of
+[Berserk](https://github.com/jhonnold/berserk) 4.7.0 by Jay Honnold, with its
+Texel-tuned weights; on random positions it gives bit-for-bit the same scores.
+Endgame knowledge from Stockfish 16's classical evaluation is layered on top.
+Both are GPL-3.0, like Erebus.
 
-See [erebus-trainer-midlevel](https://github.com/jshriver/erebus-trainer-midlevel)
-for how the net was trained, the net file format, and an inference reference
-for porting it (`docs/INFERENCE.md`).
+Every term is a tapered middlegame / endgame score, blended by game phase:
+
+| Group | Terms |
+|---|---|
+| **Material** | Piece values, piece-square tables (one set for pieces on the enemy king's half of the board, one for the other half), bishop pair, second-order material imbalance |
+| **Pawns** | Doubled, isolated (more if on an open file), backward, defended, connected / phalanx (by rank and file), candidate passers. Cached per thread by pawn structure |
+| **Passed pawns** | Rank and file, king proximity, unsupported, enemy rook or queen behind, safe advance, outside passer against a knight, square rule in pawn endings |
+| **Pieces** | Mobility per piece type, knight and bishop outposts (and reachable outposts), minor behind pawn, bad bishop, long-diagonal bishop, trapped bishop and rook, rook on open / semi-open file, queen opposite a rook, queen-rook battery |
+| **Threats** | Minor and rook attacks by target type, king attacks, safe pawn attacks and pawn-push threats (more on pinned pieces), hanging pieces, safe knight / slider attacks on the queen |
+| **King safety** | Pawn shelter and pawn storms (blocked or not) by file, castling rights, attack units from pieces hitting the king zone, safe and unsafe checks by piece, weak squares, pins, no enemy queen, knight defender |
+| **Other** | Space, complexity (adjusts the endgame score), tempo |
+| **Endgames** | KPK bitbase (generated at startup), KXK / KBNK mating, insufficient material, generic scaling (opposite bishops, pawn count); from Stockfish: KRKP, KQKP, KNNKP evaluations and KBPsK, KQKRPs, KRPKR, KRPKB, KRPPKRP, KPsK, KBPKB, KBPPKB, KBPKN, KPKP scale factors |
+
+Self-play results at 5+0.05 (UHO_Lichess openings, cutechess-cli):
+
+| Test | Games | Result |
+|---|---|---|
+| HCE (this branch) vs NNUE (`main`) | 200 | +67 ± 37 Elo |
+| Stockfish endgame layer on vs off | 600 | -5 ± 22 Elo (no measurable difference; kept on) |
+| Eval scaled ×1.6 (NNUE units) vs ×1.0 | 244 | -33 ± 35 Elo (kept at ×1.0) |
+| HCE vs Berserk 4.7 (same eval, stronger search) | 200 | -470 ± 84 Elo |
+
+The last line shows that the search, not the evaluation, now holds Erebus back.
+Bench (`erebus bench`, depth 14): 4,274,429 nodes.
 
 ---
 
@@ -197,11 +193,12 @@ next (decayed at the start of each search). `ucinewgame` clears them.
 | `SyzygyProbeDepth` | spin | 1 | Minimum remaining depth for in-search probes (1–100); positions with fewer pieces than `SyzygyProbeLimit` are probed at any depth |
 | `Syzygy50MoveRule` | check | `true` | Treat wins and losses that the 50-move rule turns into draws as draws |
 | `SyzygyProbeLimit` | spin | 7 | Maximum number of pieces to probe (0–7); 0 disables tablebase use |
-| `EvalFile` | string | `<embedded>` | Diagnostic: load a different net of the same architecture from disk |
 | `UCI_Chess960` | check | `false` | Castling in king-takes-rook notation (`e1h1`) for Chess960 GUIs. Castling from any start square works regardless; FENs may use `KQkq` / X-FEN or Shredder-FEN (`HAha`) castling fields |
 | `SeePruneDepth` | spin | 3 | Tuning: max depth for SEE pruning (0 disables it) |
 | `SeeNoisyMargin` | spin | 120 | Tuning: SEE pruning margin for captures/promotions, cp per ply (depth ≤ 3) |
 | `SeeQuietMargin` | spin | 60 | Tuning: SEE pruning margin for quiet moves, cp per ply; 1000 disables it |
+| `EvalScale` | spin | 100 | Tuning: evaluation scale in percent (10–400) |
+| `EvalFeatures` | spin | 1 | Tuning: bit mask of optional evaluation terms. Bit 0 (1) = Stockfish endgame layer (on by default; 600 games at 5+0.05 measured on vs off at -5 ± 22 Elo, no measurable difference) |
 
 ### Commands
 
@@ -218,7 +215,7 @@ Debug commands (non-standard):
 |---|---|
 | `d` | Print the board |
 | `fen` | Print the current FEN |
-| `eval` | Static NNUE evaluation, side-to-move relative |
+| `eval` | Term-by-term evaluation table (White, Black, total; middlegame and endgame, in pawns), then the static evaluation, side-to-move relative, in centipawns |
 | `perft N` | Perft divide to depth N |
 
 ### Info output
@@ -268,10 +265,6 @@ without a clock.
 | `--threads N` | Starting `Threads` value |
 | `--hash MB` | Starting `Hash` value |
 | `--syzygy-path PATH` | Load tablebases at startup (same as `SyzygyPath`) |
-| `--eval-file PATH` | Load a net from disk instead of the embedded one (diagnostic) |
-| `--probe-fen "FEN"` | Print the NNUE eval of one position and exit |
-| `--probe FILE [--probe-threads N]` | Batch-evaluate a FEN-per-line file and report throughput |
-| `--probe-symmetry "FEN" "MIRROR"` | Evaluate a position and its color-flipped mirror |
 
 Flags also accept the `--flag=value` form.
 
@@ -294,7 +287,6 @@ moves. Every position is searched, so the random plies get real scores; the stor
 | `--seed N` | clock | RNG seed (thread N uses a derived seed) |
 | `--hash MB` | 16 | Transposition table per thread |
 | `--syzygy-path PATH` | | End games on a tablebase result |
-| `--eval-file PATH` | | Generate with a different net |
 
 Repeated openings are rejected, as are openings scoring beyond ±1000.
 Adjudication: win at |score| ≥ 2500 for 4 plies; draw from ply 80 at
@@ -311,9 +303,11 @@ and TB scores fall outside the trainer's |score| ≤ 10000 filter.
 | `main.rs` | Entry point, CLI flags |
 | `uci.rs` | UCI loop, time allocation, Lazy SMP and ponder thread management |
 | `search.rs` | Iterative deepening, PVS, quiescence, move ordering, pruning |
-| `nnue.rs` | Net loading, accumulators, forward pass |
-| `eval.rs` | Evaluation entry point and score constants |
-| `board.rs` | Position state, FEN, make/unmake with incremental NNUE updates |
+| `eval.rs` | Hand-crafted evaluation (all terms), pawn cache, score constants |
+| `eval/weights.rs` | Evaluation weights |
+| `eval/endgame.rs` | Specialised endgame evaluations and scale factors |
+| `eval/kpk.rs` | KPK bitbase, built at startup |
+| `board.rs` | Position state, FEN, make/unmake |
 | `movegen.rs` | Legal move generation (pin/check-aware) and perft |
 | `moves.rs` | Move encoding, flags, `MoveList` |
 | `bitboard.rs` | Masks, magic bitboards, between/line tables |
@@ -321,14 +315,13 @@ and TB scores fall outside the trainer's |score| ≤ 10000 filter.
 | `tt.rs` | Transposition table |
 | `syzygy.rs` | Tablebase probing via `shakmaty-syzygy` |
 | `datagen.rs` | Self-play training data generation (binpacks via `sfbinpack`) |
-| `probe.rs` | Standalone NNUE probe modes |
 | `zobrist.rs` | Compile-time Zobrist keys |
 | `rng.rs` | Small xorshift PRNG (datagen, genfens) |
 | `lib.rs` | Library root; `no_std` + `alloc` without the `std` feature |
 | `sys.rs` | Clock and console hooks (std, or the firmware's `erebus_*` functions) |
 | `sync.rs` | 64-bit atomics shim and a spin lock for `no_std` |
 | `uci_bare.rs` | Single-core polled UCI loop used by the firmware |
-| `../firmware/` | ESP32-S31 firmware crate (UART, PSRAM heap, net loading from flash) |
+| `../firmware/` | ESP32-S31 firmware crate (UART, PSRAM heap, boot) |
 
 ---
 

@@ -1,5 +1,5 @@
 # `cargo run --release` flashes the firmware (and the partition table) and opens the
-# monitor. Flash the net separately, once: `make flash-net` (see the ESP32-S31 section of ../README.md).
+# monitor (see the ESP32-S31 section of ../README.md).
 [target.riscv32imafc-unknown-none-elf]
 runner = "espflash flash --monitor --chip esp32s31 --partition-table partitions.csv"
 # target.<triple>.rustflags wins over build.rustflags, so a global

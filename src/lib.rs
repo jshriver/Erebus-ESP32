@@ -28,7 +28,6 @@ pub mod board;
 pub mod eval;
 pub mod movegen;
 pub mod moves;
-pub mod nnue;
 pub mod rng;
 pub mod search;
 pub mod see;
@@ -44,5 +43,3 @@ pub mod uci_bare;
 pub mod datagen;
 #[cfg(feature = "std")]
 pub mod genfens;
-#[cfg(feature = "std")]
-pub mod probe;

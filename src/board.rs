@@ -1,4 +1,3 @@
-use alloc::sync::Arc;
 use crate::prelude::*;
 use crate::bitboard::*;
 use crate::moves::{Move, MoveFlag};
@@ -62,8 +61,6 @@ pub fn castle_index(us: Color, flags: MoveFlag) -> usize {
     us as usize * 2 + (flags == MoveFlag::CastleQueen) as usize
 }
 
-use crate::nnue::FeatDelta;
-
 #[derive(Copy, Clone)]
 pub struct IrrevState {
     pub captured:    Option<Piece>,
@@ -93,13 +90,6 @@ pub struct Board {
     castle_mask:     [u8; 64],
 
     pub history:    Vec<(Move, IrrevState)>,
-
-    nnue_stack:      crate::nnue::AccStack,
-    net:             Option<Arc<crate::nnue::Net>>,
-
-    nnue_cache:      crate::nnue::BucketCache,
-
-    eval_cache:      crate::nnue::EvalCache,
 }
 
 impl Board {
@@ -117,10 +107,6 @@ impl Board {
             castle:      [CastleInfo::default(); 4],
             castle_mask: [0xFF; 64],
             history:  Vec::new(),
-            nnue_stack:  crate::nnue::AccStack::new(),
-            net:         crate::nnue::current_net(),
-            nnue_cache:  crate::nnue::BucketCache::new(),
-            eval_cache:  crate::nnue::EvalCache::new(),
         }
     }
 
@@ -153,39 +139,6 @@ impl Board {
             self.sq_piece[sq as usize] = None;
             self.hash ^= ZOBRIST.piece[color as usize][piece as usize][sq as usize];
         }
-    }
-
-    #[inline]
-    pub fn nnue_state(&mut self) -> Option<(&crate::nnue::Net, &crate::nnue::DualAccumulator)> {
-        let net = self.net.as_deref()?;
-        let acc = self.nnue_stack.current(net, &mut self.nnue_cache);
-
-        #[cfg(debug_assertions)]
-        {
-            let mut check = crate::nnue::DualAccumulator::zeroed();
-            crate::nnue::refresh_all(net, &self.sq_piece, &mut check);
-            debug_assert_eq!(check.white, acc.white, "lazy NNUE accumulator (White) desynced from a full refresh");
-            debug_assert_eq!(check.black, acc.black, "lazy NNUE accumulator (Black) desynced from a full refresh");
-        }
-
-        Some((net, acc))
-    }
-
-    #[inline]
-    pub(crate) fn eval_cache(&self) -> &crate::nnue::EvalCache {
-        &self.eval_cache
-    }
-
-    pub fn reload_net(&mut self) {
-        self.net = crate::nnue::current_net();
-        self.nnue_cache.clear();
-        self.eval_cache.clear();
-        self.refresh_nnue();
-    }
-
-    pub fn refresh_nnue(&mut self) {
-        let Some(net) = self.net.as_deref() else { return };
-        self.nnue_stack.reset(net, &self.sq_piece);
     }
 
     pub fn from_fen(fen: &str) -> Option<Self> {
@@ -255,8 +208,6 @@ impl Board {
             board.hash ^= ZOBRIST.ep_file[(ep & 7) as usize];
         }
 
-        board.refresh_nnue();
-
         Some(board)
     }
 
@@ -305,15 +256,6 @@ impl Board {
     }
 
     pub fn make_move(&mut self, mv: Move) {
-        self.make_move_impl(mv, true);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn make_move_no_nnue(&mut self, mv: Move) {
-        self.make_move_impl(mv, false);
-    }
-
-    fn make_move_impl(&mut self, mv: Move, update_nnue: bool) {
         let from  = mv.from();
         let to    = mv.to();
         let flags = mv.flags();
@@ -332,11 +274,6 @@ impl Board {
 
         let (moving_piece, _) = self.sq_piece[from as usize].unwrap();
 
-        let mut feat: [FeatDelta; 4] = [(Piece::Pawn, Color::White, 0, false); 4];
-        let mut nfeat = 0usize;
-
-        feat[nfeat] = (moving_piece, us, from, false); nfeat += 1;
-
         if moving_piece == Piece::Pawn || mv.is_capture() || mv.is_promotion() {
             self.halfmove = 0;
         } else {
@@ -353,16 +290,11 @@ impl Board {
 
         match flags {
             MoveFlag::Quiet | MoveFlag::Capture => {
-                if let Some(cp) = irrev.captured {
-                    feat[nfeat] = (cp, them, to, false); nfeat += 1;
-                }
                 self.clear_piece(to);
                 self.set_piece(to, moving_piece, us);
-                feat[nfeat] = (moving_piece, us, to, true); nfeat += 1;
             }
             MoveFlag::DoublePush => {
                 self.set_piece(to, moving_piece, us);
-                feat[nfeat] = (moving_piece, us, to, true); nfeat += 1;
 
                 let ep = if us == Color::White { to - 8 } else { to + 8 };
                 self.ep_sq = Some(ep);
@@ -373,51 +305,29 @@ impl Board {
                 let c = self.castle[castle_index(us, flags)];
                 self.clear_piece(c.rook);
                 self.set_piece(to, Piece::King, us);
-                feat[nfeat] = (Piece::King, us, to, true); nfeat += 1;
-                feat[nfeat] = (Piece::Rook, us, c.rook, false); nfeat += 1;
                 self.set_piece(c.rook_to, Piece::Rook, us);
-                feat[nfeat] = (Piece::Rook, us, c.rook_to, true); nfeat += 1;
             }
             MoveFlag::EnPassant => {
                 let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
-                feat[nfeat] = (Piece::Pawn, them, cap_sq, false); nfeat += 1;
                 self.clear_piece(cap_sq);
                 self.set_piece(to, Piece::Pawn, us);
-                feat[nfeat] = (Piece::Pawn, us, to, true); nfeat += 1;
             }
             MoveFlag::PromKnight | MoveFlag::PromKnightCapture => {
-                if let Some(cp) = irrev.captured { feat[nfeat] = (cp, them, to, false); nfeat += 1; }
-                self.clear_piece(to); self.set_piece(to, Piece::Knight, us);
-                feat[nfeat] = (Piece::Knight, us, to, true); nfeat += 1;
+                self.clear_piece(to);
+                self.set_piece(to, Piece::Knight, us);
             }
             MoveFlag::PromBishop | MoveFlag::PromBishopCapture => {
-                if let Some(cp) = irrev.captured { feat[nfeat] = (cp, them, to, false); nfeat += 1; }
-                self.clear_piece(to); self.set_piece(to, Piece::Bishop, us);
-                feat[nfeat] = (Piece::Bishop, us, to, true); nfeat += 1;
+                self.clear_piece(to);
+                self.set_piece(to, Piece::Bishop, us);
             }
             MoveFlag::PromRook | MoveFlag::PromRookCapture => {
-                if let Some(cp) = irrev.captured { feat[nfeat] = (cp, them, to, false); nfeat += 1; }
-                self.clear_piece(to); self.set_piece(to, Piece::Rook, us);
-                feat[nfeat] = (Piece::Rook, us, to, true); nfeat += 1;
+                self.clear_piece(to);
+                self.set_piece(to, Piece::Rook, us);
             }
             MoveFlag::PromQueen | MoveFlag::PromQueenCapture => {
-                if let Some(cp) = irrev.captured { feat[nfeat] = (cp, them, to, false); nfeat += 1; }
-                self.clear_piece(to); self.set_piece(to, Piece::Queen, us);
-                feat[nfeat] = (Piece::Queen, us, to, true); nfeat += 1;
+                self.clear_piece(to);
+                self.set_piece(to, Piece::Queen, us);
             }
-        }
-
-        if update_nnue && self.net.is_some() {
-            let mut buckets = [self.nnue_stack.bucket(Color::White), self.nnue_stack.bucket(Color::Black)];
-            let mut refresh = 0u8;
-            if moving_piece == Piece::King {
-                let bucket = crate::nnue::king_bucket(us, to);
-                if bucket != buckets[us as usize] {
-                    buckets[us as usize] = bucket;
-                    refresh = 1 << us as u8;
-                }
-            }
-            self.nnue_stack.push(&feat[..nfeat], refresh, buckets, &self.pieces);
         }
 
         let old_castling = self.castling;
@@ -438,15 +348,6 @@ impl Board {
     }
 
     pub fn unmake_move(&mut self) {
-        self.unmake_move_impl(true);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unmake_move_no_nnue(&mut self) {
-        self.unmake_move_impl(false);
-    }
-
-    fn unmake_move_impl(&mut self, update_nnue: bool) {
         let (mv, irrev) = match self.history.pop() {
             Some(x) => x,
             None    => return,
@@ -507,10 +408,6 @@ impl Board {
         }
 
         self.hash = irrev.hash;
-
-        if update_nnue && self.net.is_some() && !self.nnue_stack.pop() {
-            self.refresh_nnue();
-        }
     }
 
     #[inline]
@@ -704,7 +601,6 @@ mod tests {
 
     #[test]
     fn uci_underpromotions_resolve_to_the_named_piece() {
-        crate::nnue::load_embedded();
         for (s, piece) in [("n", Piece::Knight), ("b", Piece::Bishop), ("r", Piece::Rook), ("q", Piece::Queen)] {
 
             for uci in [format!("e7e8{s}"), format!("e7d8{s}")] {
@@ -718,7 +614,6 @@ mod tests {
 
     #[test]
     fn knight_underpromotion_from_a_real_game() {
-        crate::nnue::load_embedded();
         let mut b = Board::from_fen("rnbqkbnr/pppp1pp1/4p3/7p/4P3/5P2/PPPPK1PP/RNBQ1BNR w kq - 0 4").unwrap();
         let moves = "e2e1 c7c5 d2d4 d7d5 e4d5 e6d5 f1b5 c8d7 b5d7 d8d7 b1c3 c5d4 d1d4 g8e7 g1e2 \
             b8c6 d4d3 e8c8 c1f4 d5d4 c3e4 e7g6 a2a3 g6f4 e2f4 d7c7 f4e2 c6e5 d3b3 d4d3 f3f4 d3e2 \
@@ -741,7 +636,6 @@ mod hash_tests {
 
     #[test]
     fn hash_survives_make_unmake() {
-        crate::nnue::load_embedded();
         for fen in [
             "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP3PPP/R2QKB1R w KQ - 0 8",
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",

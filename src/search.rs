@@ -7,7 +7,7 @@ use crate::sync::AtomicU64;
 use crate::sys::{Duration, Instant};
 
 use crate::board::{Board, Color, Piece};
-use crate::eval::{evaluate, DRAW_SCORE, INF, MATE_SCORE};
+use crate::eval::{evaluate_cached, PawnCache, DRAW_SCORE, INF, MATE_SCORE};
 use crate::movegen::MoveGen;
 use crate::moves::{Move, MoveList};
 use crate::see::see;
@@ -181,6 +181,7 @@ pub struct SearchTables {
     history:       Box<HistoryTable>,
     counter_moves: Box<CounterTable>,
     pawn_corr:     Box<CorrTable>,
+    pawn_cache:    PawnCache,
 }
 
 impl Default for SearchTables {
@@ -189,6 +190,7 @@ impl Default for SearchTables {
             history:       Box::new([[[[[0i32; 2]; 2]; 64]; 64]; 2]),
             counter_moves: Box::new([[Move::NULL; 64]; 64]),
             pawn_corr:     Box::new([[0; CORR_SIZE]; 2]),
+            pawn_cache:    PawnCache::new(),
         }
     }
 }
@@ -238,6 +240,7 @@ pub struct Searcher {
     history:       Box<HistoryTable>,
     counter_moves: Box<CounterTable>,
     pawn_corr:     Box<CorrTable>,
+    pawn_cache:    PawnCache,
     lmr:           [[i32; 64]; 64],
     see_prune_depth:  u32,
     see_noisy_margin: i32,
@@ -298,6 +301,7 @@ impl Searcher {
             history:       tables.history,
             counter_moves: tables.counter_moves,
             pawn_corr:     tables.pawn_corr,
+            pawn_cache:    tables.pawn_cache,
             lmr:           build_lmr_table(),
             see_prune_depth:  SEE_PRUNE_DEPTH.load(Ordering::Relaxed) as u32,
             see_noisy_margin: SEE_NOISY_MARGIN.load(Ordering::Relaxed),
@@ -335,6 +339,7 @@ impl Searcher {
             history:       self.history,
             counter_moves: self.counter_moves,
             pawn_corr:     self.pawn_corr,
+            pawn_cache:    self.pawn_cache,
         }
     }
 
@@ -384,7 +389,7 @@ impl Searcher {
         let Some(soft) = self.limits.soft_time else { return false; };
 
         let mut budget = soft;
-        let complexity = (score - evaluate(board)).abs().min(200) as f64;
+        let complexity = (score - evaluate_cached(board, &mut self.pawn_cache)).abs().min(200) as f64;
         let factor = 0.8 + 0.4 * (complexity / 200.0);
         budget = budget.mul_f64(factor);
 
@@ -396,8 +401,6 @@ impl Searcher {
         self.stopped = false;
         self.last_score = 0;
         self.root_hist_len = board.history.len();
-
-        board.refresh_nnue();
 
         decay_history(&mut self.history);
 
@@ -586,7 +589,7 @@ impl Searcher {
         }
 
         if ply >= MAX_PLY - 1 {
-            return evaluate(board);
+            return evaluate_cached(board, &mut self.pawn_cache);
         }
         if ply > 0 && self.is_draw(board, ply) {
             return DRAW_SCORE;
@@ -642,7 +645,7 @@ impl Searcher {
         } else if tt_eval != EVAL_NONE {
             tt_eval
         } else {
-            evaluate(board)
+            evaluate_cached(board, &mut self.pawn_cache)
         };
         let mut static_eval = if in_check { -INF } else { self.corrected_eval(board, raw_eval) };
 
@@ -1003,7 +1006,7 @@ impl Searcher {
 
         let in_check = board.in_check();
         if ply >= MAX_PLY - 1 {
-            return if in_check { DRAW_SCORE } else { evaluate(board) };
+            return if in_check { DRAW_SCORE } else { evaluate_cached(board, &mut self.pawn_cache) };
         }
 
         let is_pv = beta - alpha > 1;
@@ -1034,7 +1037,7 @@ impl Searcher {
         } else if tt_eval != EVAL_NONE {
             tt_eval
         } else {
-            evaluate(board)
+            evaluate_cached(board, &mut self.pawn_cache)
         };
         if !in_check {
             let stand_pat = self.corrected_eval(board, raw_eval);
@@ -1375,7 +1378,6 @@ mod tests {
 
     #[test]
     fn finds_mate_in_one() {
-        crate::nnue::load_embedded();
         let mut board = Board::from_fen("6k1/5ppp/8/8/8/8/8/R6K w - - 0 1").unwrap();
 
         let mut s = mk_searcher();
@@ -1386,7 +1388,6 @@ mod tests {
 
     #[test]
     fn wins_hanging_queen() {
-        crate::nnue::load_embedded();
 
         let mut board = Board::from_fen("4k3/8/8/8/3q4/4P3/8/4K3 w - - 0 1").unwrap();
         let mut s = mk_searcher();
@@ -1405,7 +1406,6 @@ mod tests {
 
     #[test]
     fn single_game_repetition_is_not_a_draw() {
-        crate::nnue::load_embedded();
 
         let b = after(KNIGHT_CYCLE);
         let mut s = mk_searcher();
@@ -1415,7 +1415,6 @@ mod tests {
 
     #[test]
     fn threefold_game_repetition_is_a_draw() {
-        crate::nnue::load_embedded();
         let b = after(&format!("{KNIGHT_CYCLE} {KNIGHT_CYCLE}"));
         let mut s = mk_searcher();
         s.root_hist_len = b.history.len();
@@ -1424,7 +1423,6 @@ mod tests {
 
     #[test]
     fn in_tree_repetition_is_a_draw() {
-        crate::nnue::load_embedded();
 
         let b = after(&format!("{KNIGHT_CYCLE} g1f3"));
         let mut s = mk_searcher();
@@ -1434,7 +1432,6 @@ mod tests {
 
     #[test]
     fn repetition_scan_stops_at_null_move() {
-        crate::nnue::load_embedded();
 
         let mut b = after("g1f3 g8f6");
         b.make_null_move();

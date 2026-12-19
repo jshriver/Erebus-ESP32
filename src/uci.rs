@@ -29,15 +29,15 @@ use {
 pub const ENGINE_NAME:   &str = concat!("Erebus ", env!("CARGO_PKG_VERSION"));
 pub const ENGINE_AUTHOR: &str = "Joshua Shriver";
 
-/// Hash size limits. A board has to fit the TT into PSRAM next to the 13 MB net.
+/// Hash size limits. On the board the TT lives in the 32 MB PSRAM.
 #[cfg(feature = "std")]
 pub const HASH_DEFAULT_MB: usize = 16;
 #[cfg(feature = "std")]
 pub const HASH_MAX_MB:     usize = 1024;
 #[cfg(not(feature = "std"))]
-pub const HASH_DEFAULT_MB: usize = 8;
+pub const HASH_DEFAULT_MB: usize = 16;
 #[cfg(not(feature = "std"))]
-pub const HASH_MAX_MB:     usize = 16;
+pub const HASH_MAX_MB:     usize = 24;
 
 const MOVES_TO_GO_DEFAULT: u64 = 40;
 const SOFT_FACTOR:         f64 = 0.6;
@@ -82,6 +82,16 @@ pub fn apply_global_option(name: &str, value: &str) -> bool {
         "seequietmargin" => {
             if let Ok(v) = value.parse::<i32>() {
                 SEE_QUIET_MARGIN.store(v.clamp(0, SEE_MARGIN_MAX), Ordering::Relaxed);
+            }
+        }
+        "evalfeatures" => {
+            if let Ok(v) = value.trim().parse::<u32>() {
+                crate::eval::FEATURES.store(v, Ordering::Relaxed);
+            }
+        }
+        "evalscale" => {
+            if let Ok(v) = value.trim().parse::<i32>() {
+                crate::eval::EVAL_SCALE.store(v.clamp(10, 400), Ordering::Relaxed);
             }
         }
         "uci_chess960" => {
@@ -279,12 +289,6 @@ pub fn uci_loop(
                         "syzygypath" => {
                             smp.stop_and_wait();
                             load_syzygy(&mut smp, &value);
-                        }
-                        "evalfile" => {
-
-                            smp.stop_and_wait();
-                            load_eval_file(&value);
-                            smp.board.lock().unwrap().reload_net();
                         }
                         other => {
                             apply_global_option(other, &value);
@@ -520,7 +524,7 @@ pub fn uci_loop(
             "d"     => smp.board.lock().unwrap().print(),
             "fen"   => outln!("{}", smp.board.lock().unwrap().to_fen()),
             "perft" => cmd_perft(&mut smp.board.lock().unwrap(), &tokens),
-            "eval"  => cmd_eval(&mut smp.board.lock().unwrap()),
+            "eval"  => cmd_eval(&smp.board.lock().unwrap()),
             "genfens" => {
                 smp.stop_and_wait();
                 crate::genfens::run(&tokens);
@@ -562,19 +566,6 @@ fn load_syzygy(smp: &mut SmpState, path: &str) {
     }
 }
 
-#[cfg(feature = "std")]
-fn load_eval_file(path: &str) {
-    if path.is_empty() || path == "<empty>" {
-        eprintln!("info string EvalFile ignored: no classical fallback exists, keeping current net");
-        return;
-    }
-
-    match crate::nnue::load(path) {
-        Ok(()) => eprintln!("info string NNUE eval file loaded: {}", path),
-        Err(e) => eprintln!("info string Failed to load EvalFile '{}': {} -- keeping previous net", path, e),
-    }
-}
-
 pub fn cmd_uci() {
     outln!("id name {}", ENGINE_NAME);
     outln!("id author {}", ENGINE_AUTHOR);
@@ -590,9 +581,10 @@ pub fn cmd_uci() {
         outln!("option name SyzygyProbeDepth type spin default 1 min 1 max 100");
         outln!("option name Syzygy50MoveRule type check default true");
         outln!("option name SyzygyProbeLimit type spin default 7 min 0 max 7");
-        outln!("option name EvalFile    type string default <embedded>");
     }
     outln!("option name UCI_Chess960 type check default false");
+    outln!("option name EvalScale type spin default {} min 10 max 400", crate::eval::EVAL_SCALE_DEFAULT);
+    outln!("option name EvalFeatures type spin default {} min 0 max 65535", crate::eval::FEATURES_DEFAULT);
     outln!("option name SeePruneDepth type spin default {SEE_PRUNE_DEPTH_DEFAULT} min 0 max {SEE_PRUNE_DEPTH_MAX}");
     outln!("option name SeeNoisyMargin type spin default {SEE_NOISY_MARGIN_DEFAULT} min 0 max {SEE_MARGIN_MAX}");
     outln!("option name SeeQuietMargin type spin default {SEE_QUIET_MARGIN_DEFAULT} min 0 max {SEE_MARGIN_MAX}");
@@ -715,7 +707,10 @@ pub fn cmd_perft(board: &mut Board, tokens: &[&str]) {
     outln!("\nNodes searched: {}", total);
 }
 
-pub fn cmd_eval(board: &mut Board) {
+pub fn cmd_eval(board: &Board) {
+    for line in crate::eval::trace(board).lines() {
+        outln!("{line}");
+    }
     let cp = crate::eval::evaluate(board);
-    outln!("eval (nnue, stm-relative): {cp} cp");
+    outln!("eval (hce, stm-relative): {cp}");
 }

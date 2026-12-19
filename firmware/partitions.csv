@@ -1,7 +1,5 @@
-# ESP32-S31, 16 MB flash.
-# The net (13.1 MB) cannot be linked into the app: the app image's flash mapping is
-# 4 MB. It lives in its own data partition and is copied into PSRAM at boot.
+# ESP32-S31, 16 MB flash. The app image's flash mapping is 4 MB, so the factory
+# partition is 4 MB; the rest of the flash is free.
 # Name,   Type, SubType,   Offset,    Size,      Flags
 nvs,      data, nvs,       0x9000,    0x6000,
-factory,  app,  factory,   0x10000,   0x2F0000,
-nnue,     data, undefined, 0x300000,  0xD00000,
+factory,  app,  factory,   0x10000,   0x3F0000,

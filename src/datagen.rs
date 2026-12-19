@@ -483,7 +483,6 @@ mod tests {
 
     #[test]
     fn binpack_round_trip() {
-        crate::nnue::load_embedded();
         let dir = std::env::temp_dir().join(format!("erebus-datagen-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rt.binpack");

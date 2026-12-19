@@ -95,7 +95,6 @@ mod tests {
     use super::*;
 
     fn see_uci(fen: &str, uci: &str) -> i32 {
-        crate::nnue::load_embedded();
         let b = Board::from_fen(fen).unwrap();
         let mv = b.find_uci_move(uci).expect("legal move");
         see(&b, mv)

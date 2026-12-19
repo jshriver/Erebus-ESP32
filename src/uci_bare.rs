@@ -115,7 +115,6 @@ impl Default for BareUci {
 }
 
 impl BareUci {
-    /// Needs a net already loaded (`nnue::load_from` / `load_bytes`).
     pub fn new() -> Self {
         BareUci {
             board:         Board::start_pos(),
@@ -174,7 +173,7 @@ impl BareUci {
             "d" => self.board.print(),
             "fen" => outln!("{}", self.board.to_fen()),
             "perft" => cmd_perft(&mut self.board, &tokens),
-            "eval" => cmd_eval(&mut self.board),
+            "eval" => cmd_eval(&self.board),
             "bench" => self.bench(&tokens),
             _ => outln!("info string unknown command: {}", line.trim()),
         }
@@ -201,7 +200,7 @@ impl BareUci {
                     self.move_overhead = v;
                 }
             }
-            "threads" | "syzygypath" | "evalfile" => {
+            "threads" | "syzygypath" => {
                 outln!("info string option '{name}' is not supported on this board");
             }
             other => {

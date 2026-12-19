@@ -1,10 +1,9 @@
 //!  Dream come true, 1996-2026 Halloween release
-use erebus::{bench, datagen, nnue, probe, rng, uci};
+use erebus::{bench, datagen, rng, uci};
 
 fn main() {
-
-    nnue::load_embedded();
-
+    // ~30 ms: build the KPK bitbase now rather than in the middle of a search.
+    erebus::eval::init_kpk();
     let args: Vec<String> = std::env::args().collect();
 
     if args.get(1).map(String::as_str) == Some("bench") {
@@ -13,26 +12,7 @@ fn main() {
         return;
     }
 
-    if let Some(fen) = parse_flag_value(&args, "--probe-fen") {
-        probe::run_single(&fen);
-        return;
-    }
-    if let Some(fen_path) = parse_flag_value(&args, "--probe") {
-        let threads: usize = parse_flag_value(&args, "--probe-threads")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
-            });
-        probe::run_batch(&fen_path, threads);
-        return;
-    }
-    if args.len() >= 4 && args[1] == "--probe-symmetry" {
-        probe::run_symmetry_check(&args[2], &args[3]);
-        return;
-    }
-
     let syzygy_path = parse_flag_value(&args, "--syzygy-path");
-    let eval_path = parse_flag_value(&args, "--eval-file");
     let threads = parse_flag_value(&args, "--threads")
         .and_then(|v| v.parse::<usize>().ok())
         .map(|v| v.clamp(1, uci::MAX_THREADS))
@@ -41,15 +21,6 @@ fn main() {
         .and_then(|v| v.parse::<usize>().ok())
         .map(|v| v.clamp(1, 1024))
         .unwrap_or(16);
-
-    if let Some(ref path) = eval_path {
-        match nnue::load(path) {
-            Ok(()) => eprintln!("info string NNUE eval file loaded (overrides embedded net): {path}"),
-            Err(e) => eprintln!(
-                "info string Failed to load EvalFile '{path}': {e} -- keeping embedded net"
-            ),
-        }
-    }
 
     if let Some(out) = parse_flag_value(&args, "--datagen") {
         let num = |flag: &str, default: u64| {

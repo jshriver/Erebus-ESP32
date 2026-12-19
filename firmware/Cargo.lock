@@ -489,7 +489,6 @@ dependencies = [
  "esp-alloc",
  "esp-bootloader-esp-idf",
  "esp-hal",
- "esp-storage",
 ]
 
 [[package]]

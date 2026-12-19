@@ -3,7 +3,7 @@ name = "erebus"
 version = "2.2.7"
 edition = "2024"
 rust-version = "1.88"
-description = "UCI chess engine with NNUE evaluation"
+description = "UCI chess engine with a hand-crafted evaluation"
 # The ESP32 firmware is its own crate (different target, its own .cargo/config.toml).
 exclude = ["firmware"]
 
@@ -18,12 +18,8 @@ required-features = ["std"]
 
 [features]
 default = ["std"]
-# Host build: threads (Lazy SMP), stdin/stdout UCI, Syzygy, datagen, probe, genfens,
-# and the net embedded in the binary.
-std = ["embed-net", "dep:shakmaty", "dep:shakmaty-syzygy", "dep:sfbinpack"]
-# Embed nets/net.nnue with include_bytes!. The firmware leaves this off and streams
-# the net from its own flash partition instead (the image can map only 4 MB).
-embed-net = []
+# Host build: threads (Lazy SMP), stdin/stdout UCI, Syzygy, datagen, genfens.
+std = ["dep:shakmaty", "dep:shakmaty-syzygy", "dep:sfbinpack"]
 
 [dependencies]
 shakmaty        = { version = "0.30.1", optional = true }
@@ -46,3 +42,12 @@ lto           = "fat"   # whole-program inlining across crate boundaries
 codegen-units = 1       # no per-unit boundaries limiting LTO / inlining
 panic         = "abort" # no unwinding tables; nothing uses catch_unwind
 debug         = true    # symbols for profiling (perf / flamegraph); no runtime cost
+
+# Quicker optimised build for testing (no LTO, parallel codegen, no debug info):
+# `cargo build --profile fast` -> target/fast/erebus. Ships nothing; use release for that.
+[profile.fast]
+inherits      = "release"
+lto           = false
+codegen-units = 16
+debug         = false
+incremental   = true

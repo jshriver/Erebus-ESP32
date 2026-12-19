@@ -1,7 +1,7 @@
 //! Erebus on an ESP32-S31: bare metal, `no_std`, UCI over UART0 (GPIO58 TX / GPIO59 RX).
 //!
-//! Boot: internal + PSRAM heaps -> UART with interrupt-driven RX -> the NNUE net is
-//! streamed from the `nnue` flash partition into PSRAM -> UCI loop.
+//! Boot: internal + PSRAM heaps -> UART (polled RX) -> KPK bitbase -> UCI loop.
+//! The evaluation is hand-crafted, so there is no net to load.
 #![no_std]
 #![no_main]
 
@@ -11,24 +11,19 @@ use core::cell::RefCell;
 use core::fmt::Write as _;
 
 use alloc::format;
-use alloc::string::String;
 use critical_section::Mutex;
-use esp_bootloader_esp_idf::partitions::{self, PARTITION_TABLE_MAX_LEN};
 use esp_hal::clock::CpuClock;
 use esp_hal::main;
 use esp_hal::time::Instant;
 use esp_hal::uart::{self, RxConfig, Uart, UartInterrupt};
 use esp_hal::Blocking;
-use esp_storage::FlashStorage;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 /// UART0 speed. The emulator ignores it; on a board, match the serial bridge.
 const BAUD: u32 = 115_200;
-/// Label of the flash partition holding the net (see partitions.csv).
-const NET_PARTITION: &str = "nnue";
 /// Internal-SRAM heap, taken from RAM the 2nd-stage bootloader used. Small hot
-/// allocations land here first; big ones (net, TT, caches) fall through to PSRAM.
+/// allocations land here first; big ones (TT, search tables) fall through to PSRAM.
 const INTERNAL_HEAP: usize = 60 * 1024;
 
 // ---------------------------------------------------------------- console ----
@@ -154,27 +149,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 
 // ------------------------------------------------------------------- boot ----
 
-/// Stream the net out of its flash partition straight into its PSRAM buffers.
-fn load_net(flash: &mut FlashStorage<'_>) -> Result<(), String> {
-    let mut table_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-    let table = partitions::read_partition_table(flash, &mut table_buf)
-        .map_err(|e| format!("cannot read the partition table: {e:?}"))?;
-    let part = table
-        .iter()
-        .find(|p| p.label_as_str() == NET_PARTITION)
-        .ok_or_else(|| format!("no '{NET_PARTITION}' partition: flash with partitions.csv"))?;
-    let (base, size) = (part.offset(), part.len() as usize);
-    if size < erebus::nnue::NET_FILE_BYTES {
-        return Err(format!(
-            "partition '{NET_PARTITION}' is {size} bytes, the net needs {}",
-            erebus::nnue::NET_FILE_BYTES
-        ));
-    }
-    erebus::nnue::load_from(&mut |off: usize, buf: &mut [u8]| {
-        flash.read(base + off as u32, buf).map_err(|e| format!("flash read at {off:#x}: {e:?}"))
-    })
-}
-
 #[main]
 fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
@@ -205,23 +179,10 @@ fn main() -> ! {
         stats.size / 1024,
     ));
 
+    // Build the KPK bitbase now rather than in the middle of the first search.
     let t0 = Instant::now();
-    let mut flash = FlashStorage::new(peripherals.FLASH);
-    match load_net(&mut flash) {
-        Ok(()) => erebus_write(&format!(
-            "info string NNUE net loaded from flash in {} ms\n",
-            t0.elapsed().as_millis()
-        )),
-        Err(e) => {
-            // Without a net every eval would panic: stay up and say why, repeatedly,
-            // so whoever opens the monitor sees it.
-            loop {
-                erebus_write(&format!("info string ERROR: {e}\n"));
-                let t = Instant::now();
-                while t.elapsed().as_millis() < 2000 {}
-            }
-        }
-    }
+    erebus::eval::init_kpk();
+    erebus_write(&format!("info string KPK bitbase built in {} ms\n", t0.elapsed().as_millis()));
 
     let mut engine = erebus::uci_bare::BareUci::new();
     erebus_write("info string ready\n");

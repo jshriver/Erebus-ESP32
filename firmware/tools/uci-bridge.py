@@ -23,7 +23,7 @@ import time
 import tty
 
 READY = b"info string ready"
-READY_TIMEOUT = 30.0  # seconds; the net takes ~0.3 s to load, a cold boot a bit more
+READY_TIMEOUT = 30.0  # seconds; a cold boot takes well under that
 
 BAUDS = {
     9600: termios.B9600, 19200: termios.B19200, 38400: termios.B38400,

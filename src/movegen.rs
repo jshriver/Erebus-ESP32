@@ -435,9 +435,9 @@ mod tests {
         let mut out = Vec::new();
         for i in 0..pseudo.len() {
             let mv = pseudo[i];
-            board.make_move_no_nnue(mv);
+            board.make_move(mv);
             let legal = !board.is_attacked(board.king_sq(board.side.flip()), board.side);
-            board.unmake_move_no_nnue();
+            board.unmake_move();
             if legal { out.push(mv); }
         }
         out
@@ -595,7 +595,6 @@ mod tests {
         use shakmaty::{CastlingMode, Position};
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
-        crate::nnue::load_embedded();
         for game in 0..600 {
             let fen = chess960_fen((next() % 960) as usize);
             let mut b = Board::from_fen(&fen).unwrap();
@@ -612,7 +611,7 @@ mod tests {
                 assert_eq!(ours, theirs, "game {game} at {}", b.to_fen());
                 if l.is_empty() { break; }
 
-                if game < 100 { crate::nnue::evaluate(&mut b); }
+                if game < 100 { crate::eval::evaluate(&b); }
 
                 let rt = Board::from_fen(&b.to_fen()).unwrap();
                 assert_eq!(rt.hash, b.hash, "hash drift at {}", b.to_fen());
